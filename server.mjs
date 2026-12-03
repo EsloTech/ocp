@@ -54,7 +54,7 @@ import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mj
 import { listUnhonouredFields, CACHE_KEY_ONLY, cliEffort } from "./lib/unhonoured-fields.mjs";
 import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
-import { validateTools, extractBridgeToolUses, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
+import { validateTools, extractBridgeToolUses, declaredToolNames, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
          endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
 import { runTuiTurn, reapStaleTuiSessions, resolveTuiHome, bootTuiPane, tuiPaneHealthy, poolPaneName, killLiveTurnPanes, POOL_BOOT_MS } from "./lib/tui/session.mjs";
 import { detectTuiUpstreamError } from "./lib/tui/transcript.mjs";
@@ -340,7 +340,10 @@ function parseStreamJsonLines(buffered) {
 //
 // @param {object} event — parsed NDJSON event
 // @param {boolean} sawTextDelta — true if a streaming content_block_delta text was already seen
-function parseStreamJsonEvent(event, sawTextDelta) {
+// @param {Set<string>|null} declaredNames — the client's declared tool names on a tool-bridge
+//   spawn, so a `tool_use` emitted under the BARE name is recognised as the bridge call it was
+//   meant to be (see extractBridgeToolUses). null on every other spawn: behaviour unchanged.
+function parseStreamJsonEvent(event, sawTextDelta, declaredNames = null) {
   const t = event?.type;
 
   // system/* — first-event init + other system meta (api_retry etc.)
@@ -398,7 +401,7 @@ function parseStreamJsonEvent(event, sawTextDelta) {
     // ADR 0022: a `tool_use` for one of the client's bridged tools ends the turn here. Checked
     // BEFORE the text branch and regardless of sawTextDelta, because in streaming mode the text
     // has already gone out as deltas and this event is the only place the tool call appears.
-    const toolUses = extractBridgeToolUses(event);
+    const toolUses = extractBridgeToolUses(event, declaredNames);
     if (toolUses) return { toolUses, text: extractAssistantText(event) };
     if (!sawTextDelta) {
       const blocks = event.message?.content;
@@ -2509,6 +2512,10 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
     const pendingToolUses = [];
     let pendingToolText = "";
     let toolQuiesceTimer = null;
+    // The client's declared names, so a `tool_use` the model emitted under the BARE name (copied
+    // from the rendered history, which shows the client's names) is delivered to the client
+    // instead of dying inside the spawn as "No such tool available". null without a bridge.
+    const declaredNames = Array.isArray(opts.tools) && opts.tools.length ? declaredToolNames(opts.tools) : null;
     // ONE ending, two triggers, so the two cannot drift apart. `reason` is logged because the
     // difference is operationally load-bearing: "signal" is the healthy path, and a run of
     // "quiescence" means the CLI stopped emitting the stop reason and this build is one release
@@ -2527,8 +2534,12 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       toolCalls = pendingToolUses.slice();
       toolText = pendingToolText || assembledText;
       stats.toolCallsEmitted++;
+      // `bareNames` is present only when the model called a declared tool WITHOUT the mcp__ocp__
+      // prefix and the call was delivered anyway (see extractBridgeToolUses). Absent otherwise, so
+      // the line is byte-identical to before on the normal path.
+      const bareCount = toolCalls.filter((u) => u.bare).length;
       logEvent(reason === "signal" ? "info" : "warn", "openai_tool_calls",
-        { model: cliModel, count: toolCalls.length, names: toolCalls.map((u) => u.name).slice(0, 8), endedOn: reason, signalMissing: reason !== "signal" });
+        { model: cliModel, count: toolCalls.length, names: toolCalls.map((u) => u.name).slice(0, 8), endedOn: reason, signalMissing: reason !== "signal", ...(bareCount ? { bareNames: bareCount } : {}) });
       // End the spawn rather than let it block on the bridge (which never answers tools/call --
       // see lib/mcp-bridge.mjs). SIGTERM first, SIGKILL after the same 5 s the timeout path uses.
       // #474: the whole group — a grandchild holding the pipe would otherwise keep 'close' pending.
@@ -2548,7 +2559,7 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       const { events, remainder } = parseStreamJsonLines(lineBuffer);
       lineBuffer = remainder;
       for (const event of events) {
-        const parsed = parseStreamJsonEvent(event, sawTextDelta);
+        const parsed = parseStreamJsonEvent(event, sawTextDelta, declaredNames);
         if (!parsed) continue;
         // #530: kept for a tool turn, which never sees `result`. message_start opens a new message;
         // message_delta refines the one in progress.
@@ -2681,7 +2692,8 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
         toolCalls = pendingToolUses.slice();
         toolText = pendingToolText || assembledText;
         stats.toolCallsEmitted++;
-        logEvent("warn", "openai_tool_calls", { model: cliModel, count: toolCalls.length, names: toolCalls.map((u) => u.name).slice(0, 8), endedOn: "close", signalMissing: true });
+        const bareCount = toolCalls.filter((u) => u.bare).length;
+        logEvent("warn", "openai_tool_calls", { model: cliModel, count: toolCalls.length, names: toolCalls.map((u) => u.name).slice(0, 8), endedOn: "close", signalMissing: true, ...(bareCount ? { bareNames: bareCount } : {}) });
       }
       // Tolerate null exit code when result event was seen (sandbox-wrap noise, same
       // as OLP commit 2864275 — bwrap shell exits null after model completes).
