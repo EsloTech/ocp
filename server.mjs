@@ -53,6 +53,7 @@ import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs"
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, cliEffort } from "./lib/unhonoured-fields.mjs";
 import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
+import { createPlanDetail } from "./lib/plan-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, declaredToolNames, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
          endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
@@ -4203,6 +4204,9 @@ function parseRateLimitHeaders(rl) {
   };
 }
 
+// Fork addition: per-model plan windows (lib/plan-usage.mjs), rate-limited and served with their age.
+const planDetail = createPlanDetail();
+
 async function handleUsage(_req, res) {
   const now = Date.now();
   let data;
@@ -4214,10 +4218,19 @@ async function handleUsage(_req, res) {
       usageCache = { data, fetchedAt: now };
     }
   }
+  let detail = null;
+  try {
+    let token = null;
+    try { token = getOAuthCredentials()?.accessToken || null; } catch { token = null; }
+    detail = await planDetail.get(token);
+  } catch (err) {
+    detail = { error: `plan detail failed: ${err?.message || err}`, windows: null };
+  }
   // Always attach live model stats and proxy stats (not cached)
   const uptimeMs = now - START_TIME;
   const response = {
     ...data,
+    planDetail: detail,
     proxy: {
       totalRequests: stats.totalRequests,
       activeRequests: stats.activeRequests,
@@ -5553,7 +5566,9 @@ async function handleRequest(req, res) {
 
   // GET /usage — fetches plan usage from Anthropic API with operator token; admin only
   if (req.url === "/usage" && req.method === "GET") {
-    if (!isAdmin) return jsonResponse(res, 403, { error: { message: "admin only", type: "auth_error" } });
+    // Fork addition: read-only plan usage for any validated client key too (not anonymous callers), so a client
+    // such as Hermes can show the account's limits with the key it already uses. Mutating endpoints stay admin-only.
+    if (!isAdmin && !req._authKeyId) return jsonResponse(res, 403, { error: { message: "admin or a valid API key required", type: "auth_error" } });
     return handleUsage(req, res);
   }
 
