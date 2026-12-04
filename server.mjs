@@ -56,7 +56,7 @@ import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./
 import { createPlanDetail } from "./lib/plan-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, declaredToolNames, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
-         endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
+         endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig, messageProgress } from "./lib/tool-calling.mjs";
 import { runTuiTurn, reapStaleTuiSessions, resolveTuiHome, bootTuiPane, tuiPaneHealthy, poolPaneName, killLiveTurnPanes, POOL_BOOT_MS } from "./lib/tui/session.mjs";
 import { detectTuiUpstreamError } from "./lib/tui/transcript.mjs";
 import { TuiSemaphore, SemaphoreAbortError, recordTuiEntrypoint, buildTuiHealthBlock } from "./lib/tui/semaphore.mjs";
@@ -481,6 +481,19 @@ let TOOL_CALLING = process.env.OCP_TOOL_CALLING !== "0";
 // that is the `endedOn` field on every openai_tool_calls log line: a run of "quiescence" where
 // "signal" used to be is the signal to re-measure, and it is why that field is logged at `warn`.
 const TOOL_TURN_QUIESCE_MS = parseIntEnv("OCP_TOOL_TURN_QUIESCE_MS", 2000);
+// The budget above is a budget of SILENCE, restarted by every piece of model output, and it does
+// not run while a content block is open. MEASURED on claude 2.1.337 (see messageProgress in
+// lib/tool-calling.mjs): the ~100 ms gap above holds only when the second call is short. A second
+// call that takes 11 to 16 s to write keeps its block open and streams input deltas the whole
+// time, so a budget counted once from the FIRST tool_use ended the turn with 1 call of 2 -- 25 of
+// 56 tool turns in one hour of a live agent workload, each costing a wasted round trip and
+// reporting only the handful of output tokens `message_start` knows about.
+//
+// While a block is open the message is positively unfinished, so the wait is bounded by this
+// second, larger budget of silence instead. A CLI that opens a block and then goes quiet (or that
+// renamed `content_block_stop`) therefore still costs a bounded delay, never CLAUDE_TIMEOUT, and
+// the log line names it with `openBlocks`.
+const TOOL_TURN_OPEN_BLOCK_MS = parseIntEnv("OCP_TOOL_TURN_OPEN_BLOCK_MS", 60000);
 const ALLOWED_TOOLS = (process.env.CLAUDE_ALLOWED_TOOLS ||
   "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent"
 ).split(",").map(s => s.trim()).filter(Boolean);
@@ -2513,6 +2526,14 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
     const pendingToolUses = [];
     let pendingToolText = "";
     let toolQuiesceTimer = null;
+    // Content blocks of the message in progress that started and have not ended (messageProgress).
+    // Non-empty means the model is still writing a block, whatever the clock says.
+    const openBlocks = new Set();
+    // The message the calls in hand belong to. If the CLI abandons a message and writes it again
+    // (an API retry mid-stream), the abandoned message's calls must not be delivered next to the
+    // ones that replace them: the client would run them twice. NOT MEASURED -- reasoned, and inert
+    // unless two different message ids carry calls in one spawn.
+    let pendingMessageId = null;
     // The client's declared names, so a `tool_use` the model emitted under the BARE name (copied
     // from the rendered history, which shows the client's names) is delivered to the client
     // instead of dying inside the spawn as "No such tool available". null without a bridge.
@@ -2540,12 +2561,28 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       // the line is byte-identical to before on the normal path.
       const bareCount = toolCalls.filter((u) => u.bare).length;
       logEvent(reason === "signal" ? "info" : "warn", "openai_tool_calls",
-        { model: cliModel, count: toolCalls.length, names: toolCalls.map((u) => u.name).slice(0, 8), endedOn: reason, signalMissing: reason !== "signal", ...(bareCount ? { bareNames: bareCount } : {}) });
+        { model: cliModel, count: toolCalls.length, names: toolCalls.map((u) => u.name).slice(0, 8), endedOn: reason, signalMissing: reason !== "signal", ...(bareCount ? { bareNames: bareCount } : {}),
+          // Present only when the fallback fired with a block still open: the call being written
+          // was dropped. Absent otherwise, so the line is unchanged on every other path.
+          ...(reason !== "signal" && openBlocks.size ? { openBlocks: openBlocks.size } : {}) });
       // End the spawn rather than let it block on the bridge (which never answers tools/call --
       // see lib/mcp-bridge.mjs). SIGTERM first, SIGKILL after the same 5 s the timeout path uses.
       // #474: the whole group — a grandchild holding the pipe would otherwise keep 'close' pending.
       killChildTree(proc, "SIGTERM");
       scheduleKillEscalation(proc, killChildTree); // #500
+    };
+    // (Re)start the fallback's clock. Called on every event that shows the message moving, so the
+    // budget measures silence since the LAST output rather than time since the first call, and the
+    // budget itself depends on whether a block is open (TOOL_TURN_OPEN_BLOCK_MS). A no-op until a
+    // call is in hand and once the turn has ended.
+    const armToolQuiesce = () => {
+      if (toolQuiesceTimer) { clearTimeout(toolQuiesceTimer); toolQuiesceTimer = null; }
+      if (toolCalls || !opts.tools || !pendingToolUses.length) return;
+      toolQuiesceTimer = setTimeout(() => {
+        toolQuiesceTimer = null;
+        endToolTurn("quiescence");
+      }, openBlocks.size ? TOOL_TURN_OPEN_BLOCK_MS : TOOL_TURN_QUIESCE_MS);
+      if (typeof toolQuiesceTimer.unref === "function") toolQuiesceTimer.unref();
     };
 
     proc.stdout.on("data", (d) => {
@@ -2560,6 +2597,15 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       const { events, remainder } = parseStreamJsonLines(lineBuffer);
       lineBuffer = remainder;
       for (const event of events) {
+        // Before anything below that `continue`s: every event that shows the message moving
+        // restarts the tool-turn fallback's clock, and block starts/stops choose its budget.
+        const progress = messageProgress(event);
+        if (progress) {
+          if (progress.reset) openBlocks.clear();
+          else if (progress.open !== undefined) openBlocks.add(progress.open);
+          else if (progress.close !== undefined) openBlocks.delete(progress.close);
+          armToolQuiesce();
+        }
         const parsed = parseStreamJsonEvent(event, sawTextDelta, declaredNames);
         if (!parsed) continue;
         // #530: kept for a tool turn, which never sees `result`. message_start opens a new message;
@@ -2583,6 +2629,13 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
           // let it block on the bridge (which never answers tools/call -- see lib/mcp-bridge.mjs),
           // and hand the calls up. SIGTERM first, SIGKILL after the same 5 s the timeout path uses.
           if (!toolCalls) {
+            const messageId = typeof event.message?.id === "string" ? event.message.id : null;
+            if (pendingToolUses.length && messageId && pendingMessageId && messageId !== pendingMessageId) {
+              logEvent("warn", "openai_tool_calls_superseded", { model: cliModel, dropped: pendingToolUses.length });
+              pendingToolUses.length = 0;
+              pendingToolText = "";
+            }
+            if (messageId) pendingMessageId = messageId;
             pendingToolUses.push(...parsed.toolUses);
             // BOUND THE WAIT. Name-gating the flag at boot proves the CLI ACCEPTS
             // --include-partial-messages; it proves nothing about the CLI still EMITTING
@@ -2596,12 +2649,12 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
             // So: once a call is in hand, the turn ends either on the signal or on quiescence,
             // whichever comes first. The fallback then costs a bounded delay instead of a timeout,
             // and delivers at least what 3.34.0 delivered.
-            if (!toolQuiesceTimer) {
-              toolQuiesceTimer = setTimeout(() => {
-                endToolTurn("quiescence");
-              }, TOOL_TURN_QUIESCE_MS);
-              if (typeof toolQuiesceTimer.unref === "function") toolQuiesceTimer.unref();
-            }
+            //
+            // The clock is (re)started here and on every later sign of output, and its budget
+            // depends on whether a block is still being written -- see armToolQuiesce. Counting
+            // once from the FIRST call, as this did, cut every message whose next call took
+            // longer than the budget to write.
+            armToolQuiesce();
             // The tool event's own text is empty whenever the preamble arrived as its own block
             // (measured), so this is additive rather than an assignment, and `assembledText` is the
             // fallback below -- between them the preamble survives either shape.
