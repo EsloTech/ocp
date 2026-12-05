@@ -52,7 +52,7 @@ import { parseAllowedHosts, parseAuthority, matchesDeclared, evaluateOriginGate,
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, cliEffort } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, summarizeApiRetryEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
 import { createPlanDetail } from "./lib/plan-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, declaredToolNames, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
@@ -347,8 +347,17 @@ function parseStreamJsonLines(buffered) {
 function parseStreamJsonEvent(event, sawTextDelta, declaredNames = null) {
   const t = event?.type;
 
-  // system/* — first-event init + other system meta (api_retry etc.)
-  if (t === "system") return null;
+  // system/* — first-event init + other system meta. Consumed, but `api_retry` is logged first:
+  // it is the only record of the CLI retrying a request the API has not answered (overloaded,
+  // 5xx, no response headers within the first-byte window). Dropping it silently left a request
+  // that hung to the overall timeout with nothing to show what the CLI saw.
+  if (t === "system") {
+    if (event.subtype === "api_retry") {
+      const info = summarizeApiRetryEvent(event);
+      logEvent("warn", "claude_api_retry", info ?? { data: JSON.stringify(event).slice(0, 200) });
+    }
+    return null;
+  }
   // user — echo of user message; consumed
   if (t === "user") return null;
 
@@ -2739,7 +2748,7 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       // for an event ADR 0018 classifies as a timeout (one failure, one count), and the
       // last-ditch arm below would emit tool_calls for a request whose response is already gone.
       if (timedOut) {
-        logEvent("info", "claude_reaped_after_timeout", { model: cliModel, code, signal: signal || "none", elapsed });
+        logEvent("info", "claude_reaped_after_timeout", { model: cliModel, code, signal: signal || "none", elapsed, ...(stderr ? { stderr: stderr.slice(-300) } : {}) }); // tail: what the CLI said last before the kill
         return;
       }
       if (!toolCalls && !errored && opts.tools && pendingToolUses.length) {
@@ -3427,7 +3436,7 @@ async function callClaudeStreaming(model, messages, conversationId, res, authInf
     // again, countError moving stats.errors for a timeout) and — worst — write a second error
     // frame onto a stream the timer already ended.
     if (timedOut) {
-      logEvent("info", "claude_reaped_after_timeout", { model: cliModel, code, signal: signal || "none", elapsed });
+      logEvent("info", "claude_reaped_after_timeout", { model: cliModel, code, signal: signal || "none", elapsed, ...(stderr ? { stderr: stderr.slice(-300) } : {}) }); // tail: what the CLI said last before the kill
       return;
     }
 

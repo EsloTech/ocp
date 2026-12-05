@@ -12,7 +12,7 @@ import { isLoopbackBind, openLanSafetyError, resolveSetupAuthMode } from "./lib/
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, ALWAYS_UNHONOURED, cliEffort, CLI_EFFORT_LEVELS } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, summarizeApiRetryEvent } from "./lib/cli-usage.mjs";
 import { selectCredential, isExpired } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, toolUsesToOpenAI, renderToolTurn, endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX as TC_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
 import { PREFIX as BRIDGE_PREFIX } from "./lib/mcp-bridge.mjs";
@@ -7666,6 +7666,18 @@ test("#512 summarizeRateLimitEvent: status, limit, reset and per-window utilizat
   assert.equal(Object.keys(s.windows).length, 4);
   assert.equal(s.status, undefined, "a 65-char status is dropped");
   assert.deepEqual(s.windows.w1, { utilization: 0.1, resetsAt: 1 }, "only the numeric fields survive");
+});
+
+test("summarizeApiRetryEvent: attempt, budget, delay, status, error class and the no-response wait; null for anything else", () => {
+  // Shape from CLI 2.1.337's SDK schema (system/api_retry).
+  const noResp = { type: "system", subtype: "api_retry", attempt: 1, max_retries: 10, retry_delay_ms: 520, error_status: null, error: "unknown", no_response: { waited_ms: 180000, retry_wait_ms: 520 }, session_id: "s" };
+  assert.deepEqual(summarizeApiRetryEvent(noResp), { attempt: 1, maxRetries: 10, retryDelayMs: 520, error: "unknown", noResponse: { waitedMs: 180000, retryWaitMs: 520 } });
+  const overloaded = { type: "system", subtype: "api_retry", attempt: 3, max_retries: 10, retry_delay_ms: 2000, error_status: 529, error: "server_error" };
+  assert.deepEqual(summarizeApiRetryEvent(overloaded), { attempt: 3, maxRetries: 10, retryDelayMs: 2000, errorStatus: 529, error: "server_error" });
+  for (const v of [undefined, null, 3, "x", [], {}, { type: "system", subtype: "init" }, { type: "rate_limit_event" }, { type: "system", subtype: "api_retry" }])
+    assert.equal(summarizeApiRetryEvent(v), null, JSON.stringify(v));
+  // Bounded: a long error string and non-count values are dropped, never logged verbatim.
+  assert.deepEqual(summarizeApiRetryEvent({ type: "system", subtype: "api_retry", attempt: 2, error: "e".repeat(65), retry_delay_ms: -1, no_response: "x" }), { attempt: 2 });
 });
 
 // The live path: both events reach the log through parseStreamJsonEvent and the lane that owns the
